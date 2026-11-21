@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.flickpad</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string><string>-W</string>
+    <string>--stdout</string><string>/tmp/flickpad.log</string>
+    <string>--stderr</string><string>/tmp/flickpad.log</string>
+    <string>__APP__</string>
+    <string>--args</string><string>--background</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/tmp/flickpad.log</string>
+  <key>StandardErrorPath</key><string>/tmp/flickpad.log</string>
+</dict>
+</plist>
