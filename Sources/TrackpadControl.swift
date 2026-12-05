@@ -223,18 +223,12 @@ enum TrackpadControl {
     // MARK: Video position
 
     private struct SeekState {
-        var slider: AXUIElement?
         var frame: CGRect?
         var label = ""
-        var useKeys = false
-        var lastDigit = -1
         var lastSet: TimeInterval = 0
     }
 
     private static var seek = SeekState()
-    // ANSI key codes for 0...9. YouTube jumps to that tenth of the video.
-    private static let digitKey: [CGKeyCode] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
-    private static let browserNames = ["Google Chrome", "Safari", "Firefox", "Arc", "Microsoft Edge", "Brave Browser", "Chromium", "Opera", "Vivaldi", "Orion", "Dia"]
 
     private static func enqueueSeek(_ fraction: CGFloat, starting: Bool, ending: Bool) {
         focusQueue.async { performSeek(fraction, starting: starting, ending: ending) }
@@ -245,38 +239,21 @@ enum TrackpadControl {
         if starting {
             seek = SeekState()
             if let found = findSeekTarget() {
-                seek.slider = found.slider
                 seek.frame = found.frame
                 seek.label = found.label
-                log("trackpad: seek slider \(found.label) \(found.frame)")
-            } else if frontIsBrowser() {
-                seek.useKeys = true
-                log("trackpad: seek with number keys")
+                log("trackpad: seek \(found.label) \(found.frame)")
             } else {
-                log("trackpad: no YouTube video to seek")
+                log("trackpad: no video bar in the frontmost app")
             }
         }
-        if seek.slider != nil, let frame = seek.frame {
-            // Writing the slider value reports success and then YouTube ignores it.
-            // A click on the bar is what actually jumps the video.
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - seek.lastSet > 0.08 || ending {
-                seek.lastSet = now
-                clickFraction(clamped, in: frame)
-            }
-            return
+        // A click on the bar is what jumps the video. Writing the slider value
+        // often reports success and leaves the picture where it was.
+        guard let frame = seek.frame else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - seek.lastSet > 0.08 || ending {
+            seek.lastSet = now
+            clickFraction(clamped, in: frame)
         }
-        guard seek.useKeys else { return }
-        if clamped >= 0.97 {
-            guard seek.lastDigit != 10 else { return }
-            seek.lastDigit = 10
-            postKey(119, flags: [])
-            return
-        }
-        let digit = min(9, Int(clamped * 10))
-        guard digit != seek.lastDigit else { return }
-        seek.lastDigit = digit
-        postKey(digitKey[digit], flags: [])
     }
 
     private struct SeekTarget {
@@ -286,41 +263,34 @@ enum TrackpadControl {
     }
 
     private static func findSeekTarget() -> SeekTarget? {
-        for app in seekApplications() {
-            let application = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(application, 1)
-            enableWebAccessibility(application)
-            var windowsValue: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-                  let windows = windowsValue as? [AXUIElement], !windows.isEmpty else { continue }
-            let ordered = windows.sorted {
-                axString($0, kAXTitleAttribute).localizedCaseInsensitiveContains("youtube")
-                    && !axString($1, kAXTitleAttribute).localizedCaseInsensitiveContains("youtube")
-            }
-            for window in ordered {
-                if let found = sliderByHitTest(window) ?? sliderBySearch(window) { return found }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return nil }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 1)
+        enableWebAccessibility(application)
+        for window in windows(of: application) {
+            if let found = sliderByHitTest(window) ?? sliderBySearch(window) ?? playerStrip(in: window) {
+                return found
             }
         }
         return nil
     }
 
-    private static func seekApplications() -> [NSRunningApplication] {
-        var apps: [NSRunningApplication] = []
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
-            apps.append(front)
+    // The focused window is the one on screen. Other windows of that app follow.
+    private static func windows(of application: AXUIElement) -> [AXUIElement] {
+        var ordered: [AXUIElement] = []
+        var focused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+           let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            ordered.append(focused as! AXUIElement)
         }
-        for app in NSWorkspace.shared.runningApplications {
-            guard app.processIdentifier != getpid(),
-                  browserNames.contains(app.localizedName ?? ""),
-                  !apps.contains(where: { $0.processIdentifier == app.processIdentifier }) else { continue }
-            apps.append(app)
+        var windowsValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsValue) == .success,
+           let windows = windowsValue as? [AXUIElement] {
+            for window in windows where !ordered.contains(where: { CFEqual($0, window) }) {
+                ordered.append(window)
+            }
         }
-        return apps
-    }
-
-    private static func frontIsBrowser() -> Bool {
-        guard let name = NSWorkspace.shared.frontmostApplication?.localizedName else { return false }
-        return browserNames.contains(name)
+        return ordered
     }
 
     // Chrome hides the page from accessibility until this is set, so the seek bar does not exist yet.
@@ -330,12 +300,12 @@ enum TrackpadControl {
     }
 
     private static func sliderByHitTest(_ window: AXUIElement) -> SeekTarget? {
-        guard let frame = axFrame(window), frame.width > 40, frame.height > 40 else { return nil }
+        guard let windowFrame = axFrame(window), windowFrame.width > 40, windowFrame.height > 40 else { return nil }
         let system = AXUIElementCreateSystemWide()
         let probes = [
-            CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.38),
-            CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.55),
-            CGPoint(x: frame.midX, y: frame.maxY - 70),
+            CGPoint(x: windowFrame.midX, y: windowFrame.minY + windowFrame.height * 0.38),
+            CGPoint(x: windowFrame.midX, y: windowFrame.minY + windowFrame.height * 0.55),
+            CGPoint(x: windowFrame.midX, y: windowFrame.maxY - 70),
         ]
         for probe in probes {
             var hit: AXUIElement?
@@ -343,7 +313,7 @@ enum TrackpadControl {
                   var element = hit else { continue }
             for _ in 0..<28 {
                 let nearby = [element] + axChildren(element) + axChildren(element).flatMap(axChildren)
-                if let found = bestSlider(in: nearby) { return found }
+                if let found = bestSlider(in: nearby, window: windowFrame) { return found }
                 var parent: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parent) == .success,
                       let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
@@ -363,10 +333,11 @@ enum TrackpadControl {
             let element = queue.removeFirst()
             seen += 1
             let role = axString(element, kAXRoleAttribute)
-            if role == "AXSlider", let candidate = sliderTarget(element), candidate.score > bestScore {
+            if role == "AXSlider", let candidate = sliderTarget(element, in: axFrame(window)),
+               candidate.score > bestScore || (candidate.score == bestScore && candidate.target.frame.width > (best?.frame.width ?? 0)) {
                 bestScore = candidate.score
                 best = candidate.target
-                if bestScore >= 5 { break }
+                if bestScore >= 8 { break }
             }
             if skip.contains(role) { continue }
             queue.append(contentsOf: axChildren(element))
@@ -374,27 +345,59 @@ enum TrackpadControl {
         return best
     }
 
-    private static func bestSlider(in elements: [AXUIElement]) -> SeekTarget? {
+    private static func bestSlider(in elements: [AXUIElement], window: CGRect) -> SeekTarget? {
         var best: SeekTarget?
         var bestScore = 0
         for element in elements {
             guard axString(element, kAXRoleAttribute) == "AXSlider",
-                  let candidate = sliderTarget(element), candidate.score > bestScore else { continue }
-            bestScore = candidate.score
-            best = candidate.target
+                  let candidate = sliderTarget(element, in: window) else { continue }
+            if candidate.score > bestScore || (candidate.score == bestScore && candidate.target.frame.width > (best?.frame.width ?? 0)) {
+                bestScore = candidate.score
+                best = candidate.target
+            }
         }
         return best
     }
 
-    private static func sliderTarget(_ element: AXUIElement) -> (target: SeekTarget, score: Int)? {
-        guard let frame = axFrame(element), frame.width > 160, frame.width > frame.height * 4 else { return nil }
+    private static func sliderTarget(_ element: AXUIElement, in window: CGRect?) -> (target: SeekTarget, score: Int)? {
+        guard let frame = axFrame(element), frame.width > 120, frame.width > frame.height * 4 else { return nil }
         let label = (axString(element, kAXDescriptionAttribute) + " " + axString(element, kAXTitleAttribute))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = label.lowercased()
+        if lowered.contains("volume") || lowered.contains("mute") || lowered.contains("brightness") { return nil }
         var score = 1
         if lowered.contains("seek") || lowered.contains("progress") || lowered.contains("timeline")
-            || lowered.contains("scrub") || lowered.contains("playback") { score = 5 }
+            || lowered.contains("scrub") || lowered.contains("playback") || lowered.contains("position")
+            || lowered.contains("elapsed") || lowered.contains("duration") { score = 5 }
+        if let window, frame.midY >= window.maxY - window.height * 0.35 { score += 3 }
         return (SeekTarget(slider: element, frame: frame, label: label.isEmpty ? "slider" : label), score)
+    }
+
+    // When a player draws its own bar and never exposes a slider, click along the bottom of the picture.
+    private static func playerStrip(in window: AXUIElement) -> SeekTarget? {
+        let skip: Set = ["AXMenuBar", "AXMenu", "AXMenuItem", "AXList", "AXTable", "AXOutline", "AXStaticText", "AXImage", "AXButton"]
+        var queue = [window]
+        var seen = 0
+        var best: CGRect?
+        var bestArea: CGFloat = 0
+        while !queue.isEmpty && seen < 800 {
+            let element = queue.removeFirst()
+            seen += 1
+            let role = axString(element, kAXRoleAttribute)
+            let label = (axString(element, kAXDescriptionAttribute) + " " + axString(element, kAXTitleAttribute)).lowercased()
+            if (label.contains("player") || label.contains("video") || label.contains("movie")),
+               let frame = axFrame(element), frame.width > 240, frame.height > 140 {
+                let area = frame.width * frame.height
+                if area > bestArea {
+                    bestArea = area
+                    best = frame
+                }
+            }
+            if !skip.contains(role) { queue.append(contentsOf: axChildren(element)) }
+        }
+        guard let best else { return nil }
+        let y = best.maxY - min(24, best.height * 0.06)
+        return SeekTarget(slider: nil, frame: CGRect(x: best.minX + 12, y: y, width: max(1, best.width - 24), height: 8), label: "player")
     }
 
     // Press the bar when the browser will not take a written value. Put the pointer back afterwards.
@@ -405,21 +408,6 @@ enum TrackpadControl {
         if let down = mouseEvent(.leftMouseDown, point) { post(down) }
         if let up = mouseEvent(.leftMouseUp, point) { post(up) }
         if let back { CGWarpMouseCursorPosition(back) }
-    }
-
-    @discardableResult
-    private static func setSlider(_ element: AXUIElement, fraction: CGFloat) -> Bool {
-        var settable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
-              settable.boolValue else { return false }
-        var minValue: CFTypeRef?, maxValue: CFTypeRef?
-        AXUIElementCopyAttributeValue(element, kAXMinValueAttribute as CFString, &minValue)
-        AXUIElementCopyAttributeValue(element, kAXMaxValueAttribute as CFString, &maxValue)
-        let lo = (minValue as? NSNumber)?.doubleValue ?? 0
-        let hi = (maxValue as? NSNumber)?.doubleValue ?? 1
-        guard hi > lo else { return false }
-        let value = lo + Double(fraction) * (hi - lo)
-        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, NSNumber(value: value)) == .success
     }
 
     private static func axChildren(_ element: AXUIElement) -> [AXUIElement] {

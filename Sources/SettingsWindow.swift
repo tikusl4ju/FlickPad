@@ -147,7 +147,7 @@ struct SettingsView: View {
                     Text("Hold that key, then swipe an edge of the MacBook trackpad. The same swipes work on the touch display.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Right edge, up or down: volume. Left edge: screen brightness. Along the top: keyboard brightness. Along the bottom: jump to a moment in a YouTube video.")
+                Text("Right edge, up or down: volume. Left edge: screen brightness. Along the top: keyboard brightness. Along the bottom: jump through the video in the frontmost player.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

@@ -72,11 +72,10 @@ MacBook trackpad. The same four edges work on the touch display.
 is louder.
 - **Left edge**, up or down: screen brightness.
 - **Along the top**: keyboard brightness. Moving to the right is brighter.
-- **Along the bottom**: jump through the YouTube video in the frontmost
-browser window. Where your finger sits from left to right is the moment in
-the video. FlickPad clicks YouTube's seek bar at that spot. Writing the
-slider's value reports success and does not move the video, so the click is
-what seeks. The pointer is put back where it was.
+- **Along the bottom**: jump through the video in the frontmost player, whether
+that is a browser or an app of its own. Where your finger sits from left to
+right is the moment in the video. FlickPad clicks that player's seek bar.
+The pointer is put back where it was.
 
 A tap on an edge still clicks. The swipe takes over only after your finger
 has moved along the edge. On the touch display, this stays off the whiteboard
@@ -151,7 +150,7 @@ Controller). To find them for other hardware, run `ioreg -p IOUSB -l -w0`.
 | `Sources/SettingsWindow.swift` | SwiftUI Settings window |
 | `Sources/Prefs.swift` | Saved settings and the calibration fit |
 | `Sources/MultiTouch.swift` | Multi-touch mode, finger tracking, pinch/rotate/swipe |
-| `Sources/TrackpadControl.swift` | Edge swipes for volume, brightness, and YouTube |
+| `Sources/TrackpadControl.swift` | Edge swipes for volume, brightness, and video seeking |
 | `Sources/Whiteboard.swift` | Meeting whiteboard: ink, shapes, tabs, pictures |
 | `Sources/Freehand.swift` | Smooth ink outlines, port of perfect-freehand |
 | `Sources/MenuBar.swift` | Menu bar icon and menu |
