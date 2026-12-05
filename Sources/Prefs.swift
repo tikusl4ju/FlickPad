@@ -21,6 +21,9 @@ final class Prefs: ObservableObject {
     }
     @Published var rotateEnabled: Bool { didSet { d.set(rotateEnabled, forKey: "rotateEnabled") } }
     @Published var threeFingerSwipeEnabled: Bool { didSet { d.set(threeFingerSwipeEnabled, forKey: "threeFingerSwipeEnabled") } }
+    @Published var trackpadControlEnabled: Bool { didSet { d.set(trackpadControlEnabled, forKey: "trackpadControlEnabled") } }
+    // "function" or "option": which key must be held while swiping an edge.
+    @Published var trackpadModifier: String { didSet { d.set(trackpadModifier, forKey: "trackpadModifier") } }
     // Maps the touch position on the main display (0...1) to the target display (0...1):
     // target = scale * raw + offset, per axis.
     @Published var calibration: Calibration { didSet { d.set(calibration.array, forKey: "calibration") } }
@@ -37,6 +40,8 @@ final class Prefs: ObservableObject {
             "rotateEnabled": true,
             "keyboardEnabled": true,
             "threeFingerSwipeEnabled": true,
+            "trackpadControlEnabled": true,
+            "trackpadModifier": "none",
         ])
         targetDisplayUUID = d.string(forKey: "targetDisplayUUID") ?? Prefs.defaultTargetDisplayUUID
         scrollEnabled = d.bool(forKey: "scrollEnabled")
@@ -48,6 +53,8 @@ final class Prefs: ObservableObject {
         rotateEnabled = d.bool(forKey: "rotateEnabled")
         keyboardEnabled = d.bool(forKey: "keyboardEnabled")
         threeFingerSwipeEnabled = d.bool(forKey: "threeFingerSwipeEnabled")
+        trackpadControlEnabled = d.bool(forKey: "trackpadControlEnabled")
+        trackpadModifier = d.string(forKey: "trackpadModifier") ?? "none"
         calibration = Calibration(array: d.array(forKey: "calibration") as? [Double]) ?? .identity
     }
 }

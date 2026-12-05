@@ -29,7 +29,8 @@ FlickPad keeps the native driver and rewrites its events instead:
 2. It identifies events from the touch controller by the sender ID
 
    (`CGEventField` 87). That is the IORegistry entry ID of the controller's
-    `IOHIDEventService`. Trackpad and mouse events pass through untouched.
+   `IOHIDEventService`. Ordinary trackpad and mouse events pass through.
+   An edge swipe is handled separately, as described under Trackpad control.
 3. It converts the event's position on the main display to the same relative
 
    position on the target display. Then it moves the cursor there with
@@ -59,6 +60,38 @@ Photos, Maps).
 - **Two-finger drag**: scroll. **Two-finger tap**: right-click.
 - **Three-finger swipe**: left or right switches desktops, up opens Mission
 Control, down shows the current app's windows.
+
+### Trackpad control
+
+**Trackpad control** in Settings is on by default. **Gesture** chooses how a
+swipe starts: **Just swipe** (no key), **Fn + swipe**, or **Option + swipe**.
+Hold the chosen key first when one is required, then swipe an edge of the
+MacBook trackpad. The same four edges work on the touch display.
+
+- **Right edge**, up or down: volume. Moving toward the top of the trackpad
+is louder.
+- **Left edge**, up or down: screen brightness.
+- **Along the top**: keyboard brightness. Moving to the right is brighter.
+- **Along the bottom**: jump through the YouTube video in the frontmost
+browser window. Where your finger sits from left to right is the moment in
+the video. FlickPad clicks YouTube's seek bar at that spot. Writing the
+slider's value reports success and does not move the video, so the click is
+what seeks. The pointer is put back where it was.
+
+A tap on an edge still clicks. The swipe takes over only after your finger
+has moved along the edge. On the touch display, this stays off the whiteboard
+and off the on-screen keyboard.
+
+### Whiteboard
+
+**Whiteboard** in the menu bar opens a board for sketching a flow in a
+meeting: pen, highlighter, eraser, text, box, oval, triangle, diamond, and
+arrow. A dotted style applies to the closed shapes and the arrow. Tabs work
+like a browser. Drop or paste a picture, then pinch with two fingers to
+resize a picture, shape, or stroke. Strokes use a port of
+[perfect-freehand](https://github.com/steveruizok/perfect-freehand) (MIT,
+Copyright (c) 2021 Stephen Ruiz Ltd). Boards stay in memory and clear when
+FlickPad restarts.
 
 ### On-screen keyboard
 
@@ -97,6 +130,8 @@ touch display are working, with a button to open Privacy settings.
 crosshairs on the touch display; Esc cancels), and **Reset Calibration**.
 - **Gestures**: drag-to-scroll on or off, momentum, glide length, and how long
 to hold before a press becomes a mouse drag.
+- **Trackpad control**: edge swipes on or off, and whether a swipe needs no
+key, Fn, or Option.
 - **Keyboard**: show the on-screen keyboard when you tap a text field.
 - **Advanced**: log every touch, and open the log.
 
@@ -116,6 +151,9 @@ Controller). To find them for other hardware, run `ioreg -p IOUSB -l -w0`.
 | `Sources/SettingsWindow.swift` | SwiftUI Settings window |
 | `Sources/Prefs.swift` | Saved settings and the calibration fit |
 | `Sources/MultiTouch.swift` | Multi-touch mode, finger tracking, pinch/rotate/swipe |
+| `Sources/TrackpadControl.swift` | Edge swipes for volume, brightness, and YouTube |
+| `Sources/Whiteboard.swift` | Meeting whiteboard: ink, shapes, tabs, pictures |
+| `Sources/Freehand.swift` | Smooth ink outlines, port of perfect-freehand |
 | `Sources/MenuBar.swift` | Menu bar icon and menu |
 | `Sources/Keyboard.swift` | On-screen keyboard |
 

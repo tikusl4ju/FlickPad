@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !CommandLine.arguments.contains("--background") && handOverToNewLoginAgent() { exit(0) }
         refreshDisplays()
         refreshTouchSenderIDs()
+        TrackpadControl.start()
         startWatchingDevices()
         MenuBarController.shared.install()
         CalibrationController.shared.onFinish = { msg in

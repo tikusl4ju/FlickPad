@@ -98,6 +98,7 @@ final class OnScreenKeyboard {
         if prefs.verbose { log("keyboard: hide") }
         releaseAll()
         panel?.orderOut(nil)
+        frameCG = .null
         view?.page = 0
         view?.shift = .off
     }

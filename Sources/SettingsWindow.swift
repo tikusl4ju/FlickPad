@@ -132,6 +132,25 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Trackpad control") {
+                Toggle("Trackpad control", isOn: $prefs.trackpadControlEnabled)
+                Picker("Gesture", selection: $prefs.trackpadModifier) {
+                    Text("Just swipe").tag("none")
+                    Text("Fn + swipe").tag("function")
+                    Text("Option + swipe").tag("option")
+                }
+                .disabled(!prefs.trackpadControlEnabled)
+                if prefs.trackpadModifier == "none" {
+                    Text("Swipe an edge of the MacBook trackpad. No key needed. The same swipes work on the touch display.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Hold that key, then swipe an edge of the MacBook trackpad. The same swipes work on the touch display.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Right edge, up or down: volume. Left edge: screen brightness. Along the top: keyboard brightness. Along the bottom: jump to a moment in a YouTube video.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Section("Keyboard") {
                 Toggle("Show on-screen keyboard for text fields", isOn: $prefs.keyboardEnabled)
                 Text("Tapping a text field with your finger shows a keyboard at the bottom of the touch display. Tapping anything else hides it.")

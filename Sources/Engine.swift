@@ -230,6 +230,58 @@ func isWindowDragArea(_ p: CGPoint) -> Bool {
     return false
 }
 
+// The close, minimise and zoom buttons are smaller than a fingertip, so a touch
+// this close to one lands on its centre.
+let titleButtonSnapRadius: CGFloat = 16
+var titleButtonSnap: CGPoint?
+
+func titleBarButton(near p: CGPoint) -> CGPoint? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { return nil }
+    for w in list {
+        guard let b = w[kCGWindowBounds as String] as? NSDictionary,
+              let frame = CGRect(dictionaryRepresentation: b), frame.contains(p),
+              (w[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+        guard (w[kCGWindowLayer as String] as? Int) == 0,
+              let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+              let number = w[kCGWindowNumber as String] as? Int else { return nil }
+        let centers = pid == ProcessInfo.processInfo.processIdentifier
+            ? ownTitleButtonCenters(windowNumber: number)
+            : axTitleButtonCenters(pid: pid, windowFrame: frame)
+        return centers.filter { hypot($0.x - p.x, $0.y - p.y) < titleButtonSnapRadius }
+            .min { hypot($0.x - p.x, $0.y - p.y) < hypot($1.x - p.x, $1.y - p.y) }
+    }
+    return nil
+}
+
+// Our own windows are read through AppKit; accessibility queries to ourselves
+// would deadlock on the main thread.
+func ownTitleButtonCenters(windowNumber: Int) -> [CGPoint] {
+    guard let window = NSApp.window(withWindowNumber: windowNumber),
+          let screenHeight = NSScreen.screens.first?.frame.height else { return [] }
+    return [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { type in
+        guard let button = window.standardWindowButton(type), !button.isHidden else { return nil }
+        let r = window.convertToScreen(button.convert(button.bounds, to: nil))
+        return CGPoint(x: r.midX, y: screenHeight - r.midY)
+    }
+}
+
+func axTitleButtonCenters(pid: pid_t, windowFrame: CGRect) -> [CGPoint] {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.05)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement],
+          let window = windows.first(where: { axFrame($0) == windowFrame }) else { return [] }
+    return [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute].compactMap { attr in
+        var button: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, attr as CFString, &button) == .success,
+              let button, CFGetTypeID(button) == AXUIElementGetTypeID(),
+              let r = axFrame(button as! AXUIElement) else { return nil }
+        return CGPoint(x: r.midX, y: r.midY)
+    }
+}
+
 // Sliders, scroll bars, and dividers should follow the finger straight away, as
 // on an iPad, instead of scrolling. Accessibility hit-testing blocks on the target
 // app (and would deadlock on our own windows from the main thread), so it runs in
@@ -255,24 +307,63 @@ var touchOnCanvas = false
 var lastTouchWasTap = false
 var canvasTap: (t: TimeInterval, p: CGPoint, count: Int)?
 var canvasPid: pid_t = 0
+var canvasTapUndoAllowed = true
+var immediateCanvasTouch = false
+let canvasTapMaxDuration: TimeInterval = 0.3
+// The document area of the last canvas a drawing tool was on. A touch inside it
+// draws at once, without waiting for the accessibility check, so short strokes
+// such as a signature keep up with the pen.
+var canvasFrame: CGRect?
+let canvasStrokeSlop: CGFloat = 4
+
+func topWindowPid(at p: CGPoint) -> pid_t? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                kCGNullWindowID) as? [[String: Any]] else { return nil }
+    let me = ProcessInfo.processInfo.processIdentifier
+    for w in list {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+              (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              let b = w[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: b), r.contains(p) else { continue }
+        return pid
+    }
+    return nil
+}
+
+func touchStartsOnKnownCanvas(_ p: CGPoint) -> Bool {
+    guard drawingActive, let f = canvasFrame, f.contains(p) else { return false }
+    return topWindowPid(at: p) == canvasPid
+}
 let canvasMultiTapSlop: CGFloat = 40
+// Three taps undo and four redo, so the undo waits until a fourth tap can no
+// longer follow.
 let canvasUndoTaps = 3
+let canvasRedoTaps = 4
+var canvasUndoTimer: Timer?
+// Set by the last accessibility check: a drawing tool is on in the window touched.
+var drawingActive = false
 
 // The app under the finger is often not the active one, so a typed Cmd-Z would
-// go elsewhere. Its Undo menu item (found by its Cmd-Z shortcut, so any language
+// go elsewhere. Its Undo/Redo menu item (found by its shortcut, so any language
 // works) is pressed directly; an inactive app's menu items read as disabled until
-// it is brought to the front, so then it is activated and sent Cmd-Z instead.
+// it is brought to the front, so then it is activated and sent the shortcut instead.
 let undoKey: CGKeyCode = 6  // Z
 let activateBeforeUndoDelay: TimeInterval = 0.15
+let menuShiftModifier = 1  // kAXMenuItemModifierShift; Command is implied
 
-func pressUndo(in pid: pid_t) {
+func pressUndo(in pid: pid_t, redo: Bool = false) {
+    if pid == getpid() {
+        DispatchQueue.main.async { redo ? Whiteboard.shared.canvas.redo() : Whiteboard.shared.canvas.undo() }
+        return
+    }
     focusQueue.async {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
+        let wantedMods = redo ? menuShiftModifier : 0
         func activateAndType() {
             AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             DispatchQueue.main.asyncAfter(deadline: .now() + activateBeforeUndoDelay) {
-                postKey(undoKey, flags: .maskCommand)
+                postKey(undoKey, flags: redo ? [.maskCommand, .maskShift] : .maskCommand)
             }
         }
         func children(_ e: AXUIElement) -> [AXUIElement] {
@@ -288,7 +379,7 @@ func pressUndo(in pid: pid_t) {
                 var key: CFTypeRef?, mods: CFTypeRef?, enabled: CFTypeRef?
                 AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &key)
                 AXUIElementCopyAttributeValue(item, kAXMenuItemCmdModifiersAttribute as CFString, &mods)
-                guard (key as? String)?.uppercased() == "Z", (mods as? Int) == 0 else { continue }
+                guard (key as? String)?.uppercased() == "Z", (mods as? Int) == wantedMods else { continue }
                 AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabled)
                 if (enabled as? Bool) == false { return activateAndType() }
                 AXUIElementPerformAction(item, kAXPressAction as CFString)
@@ -300,12 +391,22 @@ func pressUndo(in pid: pid_t) {
 }
 var pendingSince: TimeInterval = 0
 var pendingPoint = CGPoint.zero
+// Points seen before the touch became a mouse drag (at most lateControlDragWindow's worth).
+var touchPath: [CGPoint] = []
+let maxTouchPath = 120
+
+func recordTouchPath(_ p: CGPoint) {
+    guard touchPath.count < maxTouchPath else { return }
+    touchPath.append(p)
+}
 
 struct ControlCheck {
     var grab: CGPoint?
     var seekStrip = false
     var canvas = false
     var pid: pid_t = 0
+    var toolOn: Bool?
+    var canvasFrame: CGRect?
 }
 
 func draggableRole(at p: CGPoint, in system: AXUIElement) -> String? {
@@ -402,27 +503,47 @@ func axFrame(_ e: AXUIElement) -> CGRect? {
 }
 
 // While a markup tool that draws or selects by dragging is on (Preview, Quick
-// Look), a one-finger drag on the document draws; two fingers still scroll.
-let drawingTools: Set<String> = ["Draw", "Sketch", "Redact", "Rectangular Selection"]
+// Look, Freeform), a one-finger drag on the document draws; two fingers still scroll.
+let drawingTools: Set<String> = ["Draw", "Sketch", "Redact", "Rectangular Selection", "Drawing Tools"]
 let nonCanvasRoles: Set<String> = ["AXToolbar", "AXOutline", "AXList", "AXTable", "AXButton"]
 
-func isOnDrawingCanvas(_ p: CGPoint, in system: AXUIElement) -> Bool {
+struct DrawingState {
+    var toolOn: Bool
+    var onCanvas: Bool
+    var pid: pid_t
+    var frame: CGRect?
+}
+
+// Whether a drawing tool is on in the window under p, and whether p is on its document.
+func drawingState(at p: CGPoint, in system: AXUIElement) -> DrawingState? {
     var element: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &element) == .success else { return false }
+    guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &element) == .success,
+          let hit = element else { return nil }
+    var pid: pid_t = 0
+    AXUIElementGetPid(hit, &pid)
+    var onCanvas = true
     var window: AXUIElement?
+    var frame: CGRect?
     for _ in 0..<20 {
-        guard let e = element else { return false }
+        guard let e = element else { return nil }
         var role: CFTypeRef?
         AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
         let r = role as? String ?? ""
-        if nonCanvasRoles.contains(r) || r == "AXWebArea" { return false }
+        if r == "AXWebArea" { return DrawingState(toolOn: false, onCanvas: false, pid: pid) }
+        if nonCanvasRoles.contains(r) { onCanvas = false }
+        if r == "AXScrollArea" && frame == nil { frame = axFrame(e) }
         if r == "AXWindow" { window = e; break }
         var parent: CFTypeRef?
         guard AXUIElementCopyAttributeValue(e, kAXParentAttribute as CFString, &parent) == .success,
-              let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return false }
+              let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
         element = (parent as! AXUIElement)
     }
-    guard let window else { return false }
+    guard let window else { return nil }
+    return DrawingState(toolOn: isDrawingToolOn(in: window), onCanvas: onCanvas, pid: pid,
+                        frame: onCanvas ? frame : nil)
+}
+
+func isDrawingToolOn(in window: AXUIElement) -> Bool {
     // The tools live in toolbars; document content is skipped to keep this cheap.
     var queue = [window], visited = 0
     while !queue.isEmpty && visited < 300 {
@@ -450,24 +571,44 @@ func checkControl(near p: CGPoint) -> ControlCheck {
     let system = AXUIElementCreateSystemWide()
     AXUIElementSetMessagingTimeout(system, Float(controlCheckTimeout))
     if draggableRole(at: p, in: system) != nil { return ControlCheck(grab: p) }
-    if isOnDrawingCanvas(p, in: system) {
-        var element: AXUIElement?
-        var pid: pid_t = 0
-        if AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &element) == .success, let element {
-            AXUIElementGetPid(element, &pid)
-        }
-        return ControlCheck(canvas: true, pid: pid)
+    let drawing = drawingState(at: p, in: system)
+    if let d = drawing, d.toolOn && d.onCanvas {
+        return ControlCheck(canvas: true, pid: d.pid, toolOn: true, canvasFrame: d.frame)
     }
     let s = sliderTouchSlop
     for d in [CGVector(dx: 0, dy: -s), CGVector(dx: 0, dy: s), CGVector(dx: -s, dy: 0), CGVector(dx: s, dy: 0)] {
         let q = CGPoint(x: p.x + d.dx, y: p.y + d.dy)
-        if draggableRole(at: q, in: system) == "AXSlider" { return ControlCheck(grab: q) }
+        if draggableRole(at: q, in: system) == "AXSlider" { return ControlCheck(grab: q, toolOn: drawing?.toolOn) }
     }
-    return ControlCheck(seekStrip: isInPlayerSeekStrip(p, in: system))
+    return ControlCheck(seekStrip: isInPlayerSeekStrip(p, in: system), toolOn: drawing?.toolOn)
+}
+
+// Multi-finger touches skip the per-touch check, so this keeps palm rejection
+// informed when the hand and the pen land together.
+func refreshDrawingState(at p: CGPoint) {
+    if Whiteboard.shared.isCanvas(at: p) {
+        drawingActive = true
+        canvasPid = getpid()
+        return
+    }
+    focusQueue.async {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, Float(controlCheckTimeout))
+        guard let d = drawingState(at: p, in: system) else { return }
+        DispatchQueue.main.async {
+            drawingActive = d.toolOn
+            if d.toolOn { canvasPid = d.pid }
+            if !d.toolOn { canvasFrame = nil } else if let f = d.frame { canvasFrame = f }
+        }
+    }
 }
 
 // Returns false when nothing draggable was found.
 func applyControlCheck(_ r: ControlCheck) -> Bool {
+    if let on = r.toolOn {
+        drawingActive = on
+        if !on { canvasFrame = nil }
+    }
     if let grab = r.grab {
         startControlDrag(at: grab)
         return true
@@ -475,6 +616,7 @@ func applyControlCheck(_ r: ControlCheck) -> Bool {
     if r.canvas {
         touchOnCanvas = true
         canvasPid = r.pid
+        if let f = r.canvasFrame { canvasFrame = f }
         switch gesture {
         case .scrolling: startControlDrag(at: startPoint)
         case .idle where lastTouchWasTap && canvasTap == nil: canvasTap = (ProcessInfo.processInfo.systemUptime, startPoint, 1)
@@ -495,7 +637,12 @@ func checkDraggableControl(at p: CGPoint) {
     touchInSeekStrip = false
     touchOnCanvas = false
     focusQueue.async {
+        let t0 = ProcessInfo.processInfo.systemUptime
         let first = checkControl(near: p)
+        if prefs.verbose {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - t0) * 1000)
+            log("  control check \(ms)ms: grab=\(first.grab != nil) strip=\(first.seekStrip) canvas=\(first.canvas) tool=\(first.toolOn.map(String.init) ?? "?")")
+        }
         DispatchQueue.main.async {
             guard serial == touchSerial else { return }
             controlCheckPending = false
@@ -527,7 +674,41 @@ func startControlDrag(at grab: CGPoint) {
     gesture = .dragging
     down.location = grab
     post(down)
-    if current != grab, let drag = mouseEvent(.leftMouseDragged, current) { post(drag) }
+    // Replay the path so far, so a pen stroke keeps its shape while the check ran.
+    for q in touchPath + [current] where q != grab {
+        if let drag = mouseEvent(.leftMouseDragged, q) { post(drag) }
+    }
+    touchPath.removeAll()
+}
+
+// Counts a tap on a drawing canvas toward undo (three) or redo (four). Returns
+// true when the tap was taken for that and should not click.
+func countCanvasTap() -> Bool {
+    let now = ProcessInfo.processInfo.systemUptime
+    var taps = touchOnCanvas && canvasTapUndoAllowed ? 1 : 0
+    if let prev = canvasTap, now - prev.t < NSEvent.doubleClickInterval,
+       hypot(startPoint.x - prev.p.x, startPoint.y - prev.p.y) < canvasMultiTapSlop {
+        taps = prev.count + 1
+    }
+    if taps >= canvasRedoTaps {
+        canvasUndoTimer?.invalidate()
+        canvasTap = nil
+        if prefs.verbose { log("  four taps on drawing canvas: redo") }
+        pressUndo(in: canvasPid, redo: true)
+        return true
+    }
+    if taps == canvasUndoTaps {
+        canvasTap = (now, startPoint, taps)
+        let pid = canvasPid
+        canvasUndoTimer?.invalidate()
+        canvasUndoTimer = commonTimer(NSEvent.doubleClickInterval, repeats: false) { _ in
+            if prefs.verbose { log("  triple tap on drawing canvas: undo") }
+            pressUndo(in: pid)
+        }
+        return true
+    }
+    canvasTap = taps > 0 ? (now, startPoint, taps) : nil
+    return false
 }
 
 // Returns true when the event was consumed by the gesture.
@@ -537,10 +718,17 @@ func handleGesture(_ type: CGEventType, _ event: CGEvent, at p: CGPoint) -> Bool
         stopMomentum()
         longPressTimer?.invalidate()
         gesture = .dragging
+        startPoint = p
+        titleButtonSnap = titleBarButton(near: p)
+        if let snap = titleButtonSnap {
+            if prefs.verbose { log("  title bar button near touch: snapped to \(snap)") }
+            event.location = snap
+        }
         return false
 
     case (.leftMouseDown, _):
         tapStopsMomentum = momentumTimer != nil
+        titleButtonSnap = nil
         stopMomentum()
         gesture = .pending
         lastTouchWasTap = false
@@ -557,13 +745,45 @@ func handleGesture(_ type: CGEventType, _ event: CGEvent, at p: CGPoint) -> Bool
         }
         pendingSince = ProcessInfo.processInfo.systemUptime
         pendingPoint = p
-        checkDraggableControl(at: p)
+        touchPath.removeAll()
+        canvasTapUndoAllowed = true
+        let onWhiteboard = Whiteboard.shared.isCanvas(at: p)
+        if onWhiteboard {
+            // Our own whiteboard: every tool works by dragging, and no
+            // accessibility check is needed (or possible from the main thread).
+            touchSerial += 1
+            controlCheckPending = false
+            touchInSeekStrip = false
+            touchOnCanvas = true
+            drawingActive = true
+            canvasPid = getpid()
+            canvasTapUndoAllowed = Whiteboard.shared.canvas.allowsTapUndo
+        } else {
+            checkDraggableControl(at: p)
+            if touchStartsOnKnownCanvas(p) { touchOnCanvas = true }
+        }
+        // On a canvas everything is drawing, so once the pen is known (a hand is
+        // resting, or it is our whiteboard) the stroke starts as it touches down;
+        // waiting to tell a tap from a drag loses short strokes.
+        immediateCanvasTouch = touchOnCanvas && (handResting || onWhiteboard)
+        if immediateCanvasTouch {
+            longPressTimer?.invalidate()
+            gesture = .dragging
+            return false
+        }
         return true
 
     case (.leftMouseDragged, .pending):
         pendingPoint = p
-        guard hypot(p.x - startPoint.x, p.y - startPoint.y) > tapSlop else { return true }
-        if controlCheckPending && ProcessInfo.processInfo.systemUptime - pendingSince < controlCheckTimeout { return true }
+        recordTouchPath(p)
+        let slop = touchOnCanvas ? canvasStrokeSlop : tapSlop
+        guard hypot(p.x - startPoint.x, p.y - startPoint.y) > slop else { return true }
+        // With no hand resting yet, this touch may be the first part of a landing
+        // hand; the path is replayed once it proves to be the pen.
+        if touchOnCanvas && drawingActive && !handResting
+            && ProcessInfo.processInfo.systemUptime - pendingSince < penConfirmDelay { return true }
+        if !touchOnCanvas && controlCheckPending
+            && ProcessInfo.processInfo.systemUptime - pendingSince < controlCheckTimeout { return true }
         let dx = abs(p.x - startPoint.x), dy = abs(p.y - startPoint.y)
         canvasTap = nil
         if touchOnCanvas || (touchInSeekStrip && dx > dy * 2) {
@@ -580,6 +800,7 @@ func handleGesture(_ type: CGEventType, _ event: CGEvent, at p: CGPoint) -> Bool
         let d = CGVector(dx: lockedAxis.x ? p.x - lastPoint.x : 0,
                          dy: lockedAxis.y ? p.y - lastPoint.y : 0)
         lastPoint = p
+        recordTouchPath(p)
         CGWarpMouseCursorPosition(p)
         recordSample(p)
         postScroll(d, phase: 2, momentum: 0)
@@ -589,19 +810,7 @@ func handleGesture(_ type: CGEventType, _ event: CGEvent, at p: CGPoint) -> Bool
         longPressTimer?.invalidate()
         gesture = .idle
         lastTouchWasTap = true
-        let now = ProcessInfo.processInfo.systemUptime
-        var taps = touchOnCanvas ? 1 : 0
-        if let prev = canvasTap, now - prev.t < NSEvent.doubleClickInterval,
-           hypot(startPoint.x - prev.p.x, startPoint.y - prev.p.y) < canvasMultiTapSlop {
-            taps = prev.count + 1
-        }
-        if taps >= canvasUndoTaps {
-            canvasTap = nil
-            if prefs.verbose { log("  triple tap on drawing canvas: undo") }
-            pressUndo(in: canvasPid)
-            return true
-        }
-        canvasTap = taps > 0 ? (now, startPoint, taps) : nil
+        if countCanvasTap() { return true }
         if !tapStopsMomentum, let down = downEvent, let up = event.copy() {
             post(down)
             post(up)
@@ -616,8 +825,24 @@ func handleGesture(_ type: CGEventType, _ event: CGEvent, at p: CGPoint) -> Bool
         startMomentum()
         return true
 
+    case (.leftMouseDragged, .dragging) where titleButtonSnap != nil:
+        if hypot(p.x - startPoint.x, p.y - startPoint.y) > tapSlop { titleButtonSnap = nil } else { event.location = titleButtonSnap! }
+        return false
+
     case (.leftMouseUp, .dragging):
         gesture = .idle
+        if let snap = titleButtonSnap { event.location = snap }
+        titleButtonSnap = nil
+        if immediateCanvasTouch {
+            immediateCanvasTouch = false
+            let short = ProcessInfo.processInfo.systemUptime - pendingSince < canvasTapMaxDuration
+            if short && hypot(p.x - startPoint.x, p.y - startPoint.y) <= tapSlop {
+                lastTouchWasTap = true
+                _ = countCanvasTap()
+            } else {
+                canvasTap = nil
+            }
+        }
         return false
 
     default:
@@ -645,6 +870,7 @@ let pointerTypes: [CGEventType] = [
     .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
     .rightMouseDown, .rightMouseUp, .rightMouseDragged,
     .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+    .flagsChanged,
 ]
 let mask = pointerTypes.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
 
@@ -656,6 +882,10 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
         return Unmanaged.passUnretained(event)
     }
+    if type == .flagsChanged {
+        TrackpadControl.note(flags: event.flags)
+        return Unmanaged.passUnretained(event)
+    }
     if event.getIntegerValueField(.eventSourceUserData) == syntheticTag {
         return Unmanaged.passUnretained(event)
     }
@@ -665,6 +895,14 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
     let verbose = prefs.verbose
     if verbose && type != .mouseMoved && type != .leftMouseDragged {
         log("type=\(type.rawValue) loc=\(event.location) sender=0x\(String(sender, radix: 16)) touch=\(isTouch)")
+    }
+    // A swipe on the MacBook trackpad's edge. Swallow the pointer only after it
+    // engages, so a tap on that edge still clicks.
+    if !isTouch {
+        if TrackpadControl.shouldSuppressPointer {
+            return nil
+        }
+        TrackpadControl.notePointer(type)
     }
     guard isTouch, targetBounds != nil else { return Unmanaged.passUnretained(event) }
     if let p = remap(event.location) {
@@ -696,6 +934,18 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         kb.touchTapped()
     default:
         break
+    }
+    if let decision = TrackpadControl.pointerEvent(type, at: event.location) {
+        if decision.tookOver {
+            longPressTimer?.invalidate()
+            if gesture == .scrolling { postScroll(.zero, phase: 4, momentum: 0) }
+            // The press was already delivered when scrolling is off, or a hold already posted it.
+            if gesture == .dragging || !prefs.scrollEnabled,
+               let up = mouseEvent(.leftMouseUp, event.location) { post(up) }
+            gesture = .idle
+            downEvent = nil
+        }
+        if decision.swallow { return nil }
     }
     if prefs.scrollEnabled, handleGesture(type, event, at: event.location) {
         if verbose && type != .leftMouseDragged { log("  gesture=\(gesture)") }

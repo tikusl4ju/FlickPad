@@ -59,6 +59,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         keyboard.target = self
         if targetDisplay == nil { keyboard.action = nil }
         menu.addItem(keyboard)
+        let whiteboard = NSMenuItem(title: "Whiteboard", action: #selector(openWhiteboard), keyEquivalent: "")
+        whiteboard.target = self
+        menu.addItem(whiteboard)
         let calibrate = NSMenuItem(title: "Recalibrate…", action: #selector(recalibrate), keyEquivalent: "")
         calibrate.target = self
         if tap == nil || targetDisplay == nil { calibrate.action = nil }
@@ -99,6 +102,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openSettings() { SettingsWindowController.shared.show() }
+
+    @objc private func openWhiteboard() { Whiteboard.shared.show() }
 
     @objc private func quit() {
         // Unload the login agent first, otherwise KeepAlive starts us again.

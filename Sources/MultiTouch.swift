@@ -15,6 +15,7 @@ struct Contact {
     let id: UInt8
     let raw: (x: Double, y: Double) // 0...1 across the panel
     let p: CGPoint                  // global display coordinates on the target
+    var size = (w: 0, h: 0)         // contact size in panel units, as reported
 }
 
 final class MultiTouch {
@@ -27,6 +28,9 @@ final class MultiTouch {
     private var lastReapply = Date.distantPast
     private var lastContactCount = -1
     private var reportCounts: [UInt32: Int] = [:]
+    private var frameContacts: [Contact] = []
+    private var frameSlotsLeft = 0
+    private var lastFrameCount = 0
     private(set) var isActive = false
     private let recognizer = TouchRecognizer()
 
@@ -162,7 +166,22 @@ final class MultiTouch {
         // layout: 10-byte finger slots (flags, id, x, y, width, height), then a count.
         guard reportID == 0x91 || reportID == 1, length >= 14, let t = targetBounds else { return }
         let slots = (length - 4) / 10
-        var contacts: [Contact] = []
+        // Hybrid mode: with more contacts than slots, a frame spans several reports.
+        // After the slots come the contact count (0 in continuation reports) and a
+        // 2-byte scan time.
+        var count = Int(report[length - 3])
+        if count > maxFrameContacts { count = 0; frameSlotsLeft = 0 }
+        if count > 0 {
+            if prefs.verbose && count > slots && count != lastFrameCount { log("multi-touch: frame of \(count) contacts spans reports") }
+            lastFrameCount = count
+            frameContacts = []
+            frameSlotsLeft = count
+        } else if frameSlotsLeft == 0 {
+            frameContacts = []
+        }
+        frameSlotsLeft = max(frameSlotsLeft - slots, 0)
+        var contacts = frameContacts
+        defer { frameContacts = contacts }
         for i in 0..<slots {
             let o = 1 + i * 10
             guard report[o] & 1 == 1 else { continue }
@@ -171,10 +190,13 @@ final class MultiTouch {
             let (fx, fy) = prefs.calibration.apply(rx, ry)
             let p = CGPoint(x: t.minX + CGFloat(min(max(fx, 0), 1)) * (t.width - 1),
                             y: t.minY + CGFloat(min(max(fy, 0), 1)) * (t.height - 1))
-            contacts.append(Contact(id: report[o + 1], raw: (rx, ry), p: p))
+            let w = Int(report[o + 6]) | Int(report[o + 7]) << 8
+            let h = Int(report[o + 8]) | Int(report[o + 9]) << 8
+            contacts.append(Contact(id: report[o + 1], raw: (rx, ry), p: p, size: (w, h)))
         }
+        guard frameSlotsLeft == 0 else { return }
         if prefs.verbose && contacts.count != lastContactCount {
-            log("multi-touch: \(contacts.count) finger(s) \(contacts.map { "#\($0.id)(\(Int($0.p.x)),\(Int($0.p.y)))" }.joined(separator: " "))")
+            log("multi-touch: \(contacts.count) finger(s) \(contacts.map { "#\($0.id)(\(Int($0.p.x)),\(Int($0.p.y)) \($0.size.w)x\($0.size.h))" }.joined(separator: " "))")
         }
         lastContactCount = contacts.count
         recognizer.update(contacts.sorted { $0.id < $1.id })
@@ -243,17 +265,40 @@ func postKey(_ code: CGKeyCode, flags: CGEventFlags) {
     }
 }
 
+let maxFrameContacts = 10
+let handLandingWindow: TimeInterval = 0.05
+// With no hand resting yet, a new touch waits this long before drawing, so a palm
+// that lands first can show its size.
+let penConfirmDelay: TimeInterval = 0.15
+let penGapTimeout: TimeInterval = 0.15
+let penGapNear: CGFloat = 20
+let penGapMinSpeed: CGFloat = 80
+let penGapMaxTurnCos: CGFloat = 0.64  // about 50 degrees
+// Set while a resting hand has been recognised, so the pen is known and can draw at once.
+var handResting = false
+
 final class TouchRecognizer {
-    private enum Phase { case none, one, two, three, waitLift, keyboard }
+    private enum Phase { case none, one, two, three, waitLift, keyboard, penGap }
     private var keyboardIDs = Set<UInt8>()
     private enum TwoFinger { case undecided, pinch, rotate, scroll }
 
     private var phase = Phase.none
+    private var pinchingBoard = false
+    private var trackpad: TrackpadControl.Session?
 
     // One finger
+    private var oneID: UInt8?
+    private var palmIDs = Set<UInt8>()
+    private var sizedPalmIDs = Set<UInt8>()
+    private var bigIDs = Set<UInt8>()
+    private var firstSeen: [UInt8: TimeInterval] = [:]
+    private var gapTimer: Timer?
     private var onePoint = CGPoint.zero
     private var oneStart = CGPoint.zero
     private var oneButtonDown = false
+    private var oneMoveTime: TimeInterval = 0
+    private var oneVelocity = CGVector.zero
+    private var gapStart: TimeInterval = 0
     private var clicks: Int64 = 1
     private var lastTap: (t: TimeInterval, p: CGPoint, clicks: Int64)?
 
@@ -275,6 +320,7 @@ final class TouchRecognizer {
         switch phase {
         case .one: cancelOne()
         case .two: endTwo(tapAllowed: false)
+        case .penGap: finishPenGap()
         default: break
         }
         phase = .none
@@ -302,13 +348,30 @@ final class TouchRecognizer {
             if cs.isEmpty { phase = .none }
             return
         }
+        let all = cs
+        let cs = rejectPalms(cs)
+        // Palm rejection can switch on mid-gesture (the drawing-tool check is
+        // asynchronous); drop the multi-finger gesture and follow the pen.
+        if cs.count < all.count && (phase == .two || phase == .three || phase == .waitLift) {
+            if phase == .two { endTwo(tapAllowed: false) }
+            phase = .none
+        }
+        if phase == .one, let id = oneID, palmIDs.contains(id) {
+            cancelOne()
+            phase = .none
+        }
         let n = cs.count
         switch phase {
         case .none:
             begin(cs)
         case .one:
-            if n == 1 {
+            if n == 1 && cs[0].id != oneID {
+                cancelOne()
+                begin(cs)
+            } else if n == 1 {
                 moveOne(cs[0].p)
+            } else if n == 0 && drawingActive && (gesture == .dragging || touchOnCanvas) {
+                startPenGap()
             } else if n == 0 {
                 endOne()
                 phase = .none
@@ -332,10 +395,110 @@ final class TouchRecognizer {
             if n == 0 { phase = .none }
         case .keyboard:
             break
+        case .penGap:
+            // A skip comes back where the pen was heading; a deliberate lift (the
+            // next bar of an E) lands somewhere else.
+            if let c = cs.first(where: { continuesStroke($0.p) }) {
+                gapTimer?.invalidate()
+                if prefs.verbose { log("multi-touch: pen skip bridged (\(Int((now - gapStart) * 1000))ms)") }
+                oneID = c.id
+                phase = .one
+                moveOne(c.p)
+            } else if n > 0 {
+                if prefs.verbose { log("multi-touch: new stroke after lift") }
+                finishPenGap()
+                begin(cs)
+            }
         }
     }
 
+    // A passive stylus skips for a few frames mid-stroke; the stroke stays open
+    // that long and continues if the pen comes back close to where it left.
+    private func startPenGap() {
+        phase = .penGap
+        gapStart = now
+        gapTimer?.invalidate()
+        gapTimer = commonTimer(penGapTimeout, repeats: false) { [weak self] _ in
+            guard let self, self.phase == .penGap else { return }
+            self.finishPenGap()
+        }
+    }
+
+    // A skip comes back very close, or further along the way the pen was moving.
+    // A deliberate lift to start the next stroke (the next bar of an E, back to
+    // the top of a B) jumps back against the direction of travel.
+    private func continuesStroke(_ p: CGPoint) -> Bool {
+        let d = CGVector(dx: p.x - onePoint.x, dy: p.y - onePoint.y)
+        let dist = hypot(d.dx, d.dy)
+        if dist < penGapNear { return true }
+        let speed = hypot(oneVelocity.dx, oneVelocity.dy)
+        guard speed > penGapMinSpeed else { return false }
+        let cosAngle = (d.dx * oneVelocity.dx + d.dy * oneVelocity.dy) / (dist * speed)
+        let reach = speed * CGFloat(now - gapStart + 0.05) * 1.6 + penGapNear
+        return cosAngle > penGapMaxTurnCos && dist < reach
+    }
+
+    private func finishPenGap() {
+        gapTimer?.invalidate()
+        endOne()
+        phase = .none
+    }
+
+    // While a drawing tool is on, a resting hand is ignored until it lifts. The
+    // pen tip always reads 1x1, while a palm or finger reads larger in at least
+    // some frames, so anything that ever reads larger is hand. Among the small
+    // contacts, the one already drawing stays the pen; otherwise the newest is,
+    // since fingers settle first and the pen comes down last. Contacts landing
+    // together with nothing resting yet are a hand coming down.
+    private func rejectPalms(_ cs: [Contact]) -> [Contact] {
+        let ids = Set(cs.map(\.id))
+        palmIDs.formIntersection(ids)
+        sizedPalmIDs.formIntersection(ids)
+        firstSeen = firstSeen.filter { ids.contains($0.key) }
+        for c in cs where firstSeen[c.id] == nil { firstSeen[c.id] = now }
+        defer { handResting = !sizedPalmIDs.isEmpty }
+        guard drawingActive else {
+            palmIDs.removeAll()
+            sizedPalmIDs.removeAll()
+            return cs
+        }
+        // A finger drawing on its own may read large too, so size only counts once
+        // something else is touching.
+        let drawingID = phase == .one && gesture == .dragging ? oneID : nil
+        bigIDs.formIntersection(ids)
+        for c in cs where c.size.w * c.size.h >= (c.id == drawingID ? 4 : 2) { bigIDs.insert(c.id) }
+        if cs.count > 1 {
+            sizedPalmIDs.formUnion(bigIDs)
+            palmIDs.formUnion(bigIDs)
+        }
+        let live = cs.filter { !palmIDs.contains($0.id) }
+        // Two fingertips on the whiteboard are a pinch. A fingertip sometimes reads 2x2,
+        // so only a really large contact is still the hand.
+        let fingers = cs.filter { $0.size.w * $0.size.h < 12 && Whiteboard.shared.canvasContainsTouch($0.p) }
+        if fingers.count == 2 && cs.filter({ Whiteboard.shared.canvasContainsTouch($0.p) }).count == 2 {
+            palmIDs.subtract(fingers.map(\.id))
+            sizedPalmIDs.subtract(fingers.map(\.id))
+            return fingers
+        }
+        if palmIDs.isEmpty && live.count > 1 {
+            let times = live.compactMap { firstSeen[$0.id] }
+            if let first = times.min(), let last = times.max(), last - first < handLandingWindow {
+                palmIDs.formUnion(live.map(\.id))
+                if prefs.verbose { log("multi-touch: hand landed, \(live.count) contacts rejected") }
+                return []
+            }
+        }
+        guard live.count > 1 else { return live }
+        let pen = live.first { $0.id == drawingID }
+            ?? live.max { (firstSeen[$0.id] ?? 0) < (firstSeen[$1.id] ?? 0) }!
+        for c in live where c.id != pen.id { palmIDs.insert(c.id) }
+        if prefs.verbose { log("multi-touch: palm rejected, pen is #\(pen.id)") }
+        return [pen]
+    }
+
     private func begin(_ cs: [Contact]) {
+        oneID = cs.count == 1 ? cs[0].id : nil
+        if cs.count > 1, let top = cs.min(by: { $0.p.y < $1.p.y }) { refreshDrawingState(at: top.p) }
         switch cs.count {
         case 0: phase = .none
         case 1: beginOne(cs[0].p)
@@ -356,12 +519,15 @@ final class TouchRecognizer {
         phase = .one
         onePoint = p
         oneStart = p
+        oneVelocity = .zero
+        oneMoveTime = now
         if let last = lastTap, now - last.t < NSEvent.doubleClickInterval,
            hypot(p.x - last.p.x, p.y - last.p.y) < 24 {
             clicks = last.clicks + 1
         } else {
             clicks = 1
         }
+        trackpad = TrackpadControl.arm(at: p)
         CGWarpMouseCursorPosition(p)
         if let move = mouseEvent(.mouseMoved, p) { post(move) }
         oneButtonDown = !prefs.scrollEnabled
@@ -369,12 +535,37 @@ final class TouchRecognizer {
     }
 
     private func moveOne(_ p: CGPoint) {
+        if var session = trackpad {
+            let tookOver = TrackpadControl.update(&session, to: p)
+            trackpad = session
+            if session.engaged {
+                if tookOver { abandonPointer() }
+                onePoint = p
+                return
+            }
+        }
         guard p != onePoint else { return }
+        // Spans pen skips too, so the direction survives them.
+        let dt = now - oneMoveTime
+        if dt > 0.002 && dt < 0.25 {
+            let v = CGVector(dx: (p.x - onePoint.x) / dt, dy: (p.y - onePoint.y) / dt)
+            oneVelocity = CGVector(dx: (oneVelocity.dx + v.dx) / 2, dy: (oneVelocity.dy + v.dy) / 2)
+        } else {
+            oneVelocity = .zero
+        }
+        oneMoveTime = now
         onePoint = p
         send(.leftMouseDragged, p)
     }
 
     private func endOne() {
+        if let session = trackpad {
+            trackpad = nil
+            if session.engaged {
+                TrackpadControl.finish(session)
+                return
+            }
+        }
         let moved = hypot(onePoint.x - oneStart.x, onePoint.y - oneStart.y)
         let wasTap = moved <= tapSlop
         lastTap = wasTap ? (now, oneStart, clicks) : nil
@@ -383,7 +574,28 @@ final class TouchRecognizer {
         send(.leftMouseUp, onePoint)
     }
 
+    // The edge swipe took over, so the click or scroll that had started must stop.
+    private func abandonPointer() {
+        longPressTimer?.invalidate()
+        switch gesture {
+        case .scrolling:
+            postScroll(.zero, phase: 4, momentum: 0)
+        case .dragging:
+            if let up = mouseEvent(.leftMouseUp, onePoint, clicks: clicks) { post(up) }
+        default:
+            if oneButtonDown, let up = mouseEvent(.leftMouseUp, onePoint, clicks: clicks) { post(up) }
+        }
+        gesture = .idle
+        downEvent = nil
+        oneButtonDown = false
+        immediateCanvasTouch = false
+    }
+
     private func cancelOne() {
+        if let session = trackpad {
+            trackpad = nil
+            if session.engaged { TrackpadControl.finish(session) }
+        }
         switch gesture {
         case .pending:
             longPressTimer?.invalidate()
@@ -391,10 +603,12 @@ final class TouchRecognizer {
             postScroll(.zero, phase: 4, momentum: 0)
         case .dragging:
             oneButtonDown = true
+            if immediateCanvasTouch { Whiteboard.shared.canvas.cancelStroke() }
         case .idle:
             break
         }
         gesture = .idle
+        immediateCanvasTouch = false
         if oneButtonDown, let up = mouseEvent(.leftMouseUp, onePoint, clicks: clicks) { post(up) }
         oneButtonDown = false
         lastTap = nil
@@ -421,6 +635,7 @@ final class TouchRecognizer {
         twoMoved = 0
         (c0, d0, a0) = metrics(cs)
         (cPrev, dPrev, aPrev) = (c0, d0, a0)
+        pinchingBoard = false
         stopMomentum()
         CGWarpMouseCursorPosition(c0)
         if let move = mouseEvent(.mouseMoved, c0) { post(move) }
@@ -437,7 +652,8 @@ final class TouchRecognizer {
             let spread = abs(d - d0), pan = hypot(c.x - c0.x, c.y - c0.y)
             if spread > 16 && spread > pan {
                 twoMode = .pinch
-                postGesture(gestureSubtypeMagnify, phase: gesturePhaseBegan, value: 0, at: c0)
+                pinchingBoard = Whiteboard.shared.canvasContainsTouch(c0)
+                if !pinchingBoard { postGesture(gestureSubtypeMagnify, phase: gesturePhaseBegan, value: 0, at: c0) }
             } else if prefs.rotateEnabled && abs(angleDelta(a, a0)) > 15 * .pi / 180 {
                 twoMode = .rotate
                 postGesture(gestureSubtypeRotate, phase: gesturePhaseBegan, value: 0, at: c0)
@@ -455,7 +671,11 @@ final class TouchRecognizer {
         case .undecided:
             break
         case .pinch:
-            if dPrev > 0 {
+            if pinchingBoard {
+                let scale = d0 > 0 ? d / d0 : 1
+                let at = c0
+                DispatchQueue.main.async { Whiteboard.shared.applyPinch(scale: scale, at: at) }
+            } else if dPrev > 0 {
                 postGesture(gestureSubtypeMagnify, phase: gesturePhaseChanged, value: Double(d / dPrev - 1), at: c0)
             }
         case .rotate:
@@ -481,7 +701,12 @@ final class TouchRecognizer {
                 }
             }
         case .pinch:
-            postGesture(gestureSubtypeMagnify, phase: gesturePhaseEnded, value: 0, at: c0)
+            if pinchingBoard {
+                DispatchQueue.main.async { Whiteboard.shared.endPinch() }
+            } else {
+                postGesture(gestureSubtypeMagnify, phase: gesturePhaseEnded, value: 0, at: c0)
+            }
+            pinchingBoard = false
         case .rotate:
             postGesture(gestureSubtypeRotate, phase: gesturePhaseEnded, value: 0, at: c0)
         case .scroll:
