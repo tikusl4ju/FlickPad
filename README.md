@@ -64,7 +64,7 @@ Control, down shows the current app's windows.
 ### Trackpad control
 
 **Trackpad control** in Settings is on by default. **Gesture** chooses how a
-swipe starts: **Just swipe** (no key), **Fn + swipe**, or **Option + swipe**.
+swipe starts: **Just swipe** (no key), **Fn + swipe**, **Option + swipe**, or **Command + swipe**.
 Hold the chosen key first when one is required, then swipe an edge of the
 MacBook trackpad. The same four edges work on the touch display.
 
@@ -130,7 +130,7 @@ crosshairs on the touch display; Esc cancels), and **Reset Calibration**.
 - **Gestures**: drag-to-scroll on or off, momentum, glide length, and how long
 to hold before a press becomes a mouse drag.
 - **Trackpad control**: edge swipes on or off, and whether a swipe needs no
-key, Fn, or Option.
+key, Fn, Option, or Command.
 - **Keyboard**: show the on-screen keyboard when you tap a text field.
 - **Advanced**: log every touch, and open the log.
 

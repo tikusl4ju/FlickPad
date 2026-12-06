@@ -40,11 +40,12 @@ enum TrackpadControl {
         startBuiltInTrackpad()
     }
 
-    // The event tap reports Fn and Option here. Mouse events often omit them, so only flag changes update this.
+    // The event tap reports Fn, Option, and Command here. Mouse events often omit them, so only flag changes update this.
     static func note(flags: CGEventFlags) {
         flagLock.lock()
         fnLatched = flags.contains(.maskSecondaryFn)
         optionLatched = flags.contains(.maskAlternate)
+        commandLatched = flags.contains(.maskCommand)
         flagLock.unlock()
     }
 
@@ -118,6 +119,7 @@ enum TrackpadControl {
     private static let flagLock = NSLock()
     private static var fnLatched = false
     private static var optionLatched = false
+    private static var commandLatched = false
     private static var pointer: Session?
 
     private static func modifierHeld() -> Bool {
@@ -126,6 +128,8 @@ enum TrackpadControl {
             return true
         case "option":
             return latchedOption || flagDown(.maskAlternate)
+        case "command":
+            return latchedCommand || flagDown(.maskCommand)
         default:
             return latchedFn || flagDown(.maskSecondaryFn)
         }
@@ -139,6 +143,11 @@ enum TrackpadControl {
     private static var latchedOption: Bool {
         flagLock.lock(); defer { flagLock.unlock() }
         return optionLatched
+    }
+
+    private static var latchedCommand: Bool {
+        flagLock.lock(); defer { flagLock.unlock() }
+        return commandLatched
     }
 
     private static func flagDown(_ flag: CGEventFlags) -> Bool {

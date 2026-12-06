@@ -138,6 +138,7 @@ struct SettingsView: View {
                     Text("Just swipe").tag("none")
                     Text("Fn + swipe").tag("function")
                     Text("Option + swipe").tag("option")
+                    Text("Command + swipe").tag("command")
                 }
                 .disabled(!prefs.trackpadControlEnabled)
                 if prefs.trackpadModifier == "none" {
